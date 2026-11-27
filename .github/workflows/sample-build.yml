@@ -16,13 +16,27 @@
 #   php     composer install, php -l on every file, then start the server
 #   python  pip install, compile every file, then start the server
 #
-# The servers get a .env made from .env.sample with dummy credentials, so they
-# start up but never talk to Global Payments.
+# The servers get a .env made from .env.sample (or .env.example) with dummy
+# credentials, so they start up but never talk to Global Payments.
+#
+# A repo whose backends are API only (no home page) can point the check at
+# another path:
+#
+#   jobs:
+#     build:
+#       uses: globalpayments-samples/.github/.github/workflows/sample-build.yml@main
+#       with:
+#         home-page: /api/health
 
 name: Sample build
 
 on:
   workflow_call:
+    inputs:
+      home-page:
+        description: Path the started server has to answer with a 2xx or 3xx
+        type: string
+        default: /
 
 permissions:
   contents: read
@@ -198,17 +212,22 @@ jobs:
       - name: Write a .env with dummy credentials
         if: contains(fromJSON('["nodejs", "php", "python"]'), matrix.lang)
         run: |
-          if [ ! -f .env.sample ]; then
-            echo "No .env.sample, starting without a .env"
+          if [ -f .env.sample ]; then
+            sample=.env.sample
+          elif [ -f .env.example ]; then
+            sample=.env.example
+          else
+            echo "No .env.sample or .env.example, starting without a .env"
             exit 0
           fi
           # Keys, secrets and ids get a dummy value, the rest (environment, urls, rates) stays as in the sample
-          sed -E 's/^([A-Z0-9_]*(KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|_ID|_STR)[A-Z0-9_]*)=.*/\1=dummy/' .env.sample > .env
+          sed -E 's/^([A-Z0-9_]*(KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|_ID|_STR)[A-Z0-9_]*)=.*/\1=dummy/' "$sample" > .env
 
       - name: Start the server and load the home page
         if: contains(fromJSON('["nodejs", "php", "python"]'), matrix.lang)
         env:
           LANG_DIR: ${{ matrix.lang }}
+          HOME_PAGE: ${{ inputs.home-page }}
         run: |
           case "$LANG_DIR" in
             nodejs) start="npm start" ;;
@@ -221,8 +240,8 @@ jobs:
           server=$!
 
           for _ in $(seq 1 30); do
-            if curl -fs -o /dev/null --max-time 5 "http://127.0.0.1:$PORT/"; then
-              echo "Home page loaded on port $PORT"
+            if curl -fs -o /dev/null --max-time 5 "http://127.0.0.1:$PORT$HOME_PAGE"; then
+              echo "$HOME_PAGE loaded on port $PORT"
               kill "$server"
               exit 0
             fi
@@ -233,7 +252,7 @@ jobs:
             sleep 1
           done
 
-          echo "::error::The home page did not load on port $PORT"
+          echo "::error::$HOME_PAGE did not load on port $PORT"
           echo "--- server.log ---"
           cat server.log
           kill "$server" 2>/dev/null || true
