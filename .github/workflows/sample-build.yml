@@ -1,0 +1,257 @@
+# Builds every backend in a sample repo so a broken one shows up on the PR.
+#
+# Sample repos call this from their own .github/workflows/build.yml:
+#
+#   jobs:
+#     build:
+#       uses: globalpayments-samples/.github/.github/workflows/sample-build.yml@main
+#
+# It looks for the usual language folders (dotnet, java, go, nodejs, php,
+# python) and runs one job per folder it finds:
+#
+#   dotnet  restore and build (warnings are fine)
+#   java    mvn package without tests
+#   go      go vet and go build
+#   nodejs  npm ci, then start the server and load the home page
+#   php     composer install, php -l on every file, then start the server
+#   python  pip install, compile every file, then start the server
+#
+# The servers get a .env made from .env.sample with dummy credentials, so they
+# start up but never talk to Global Payments.
+
+name: Sample build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  detect:
+    name: Find backends
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.find.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: List language folders and their versions
+        id: find
+        run: |
+          # Prints the version from a Dockerfile FROM line, e.g. "FROM node:24-alpine" gives 24.
+          from_dockerfile() {
+            grep -m1 -oE "^FROM +([^ ]*/)?$2:[0-9]+(\.[0-9]+)?" "$1/Dockerfile" 2>/dev/null | grep -oE '[0-9.]+$'
+          }
+
+          matrix='[]'
+          add() {
+            echo "Found $1 (version $2)"
+            matrix=$(jq -c --arg lang "$1" --arg version "$2" '. + [{lang: $lang, version: $version}]' <<< "$matrix")
+          }
+
+          if [ -d dotnet ]; then
+            # <TargetFramework>net10.0</TargetFramework> gives 10.0.x
+            v=$(find dotnet -name '*.csproj' -not -path '*/obj/*' -exec grep -ho '<TargetFramework>net[0-9.]*' {} + | head -1 | grep -oE '[0-9.]+$')
+            add dotnet "${v:-10.0}.x"
+          fi
+
+          if [ -d java ]; then
+            v=$(grep -m1 -oE '<(maven\.compiler\.release|maven\.compiler\.source|java\.version|release)>[0-9]+' java/pom.xml 2>/dev/null | grep -oE '[0-9]+$')
+            add java "${v:-21}"
+          fi
+
+          if [ -d go ]; then
+            # setup-go reads the exact version from go.mod, this is just for the log
+            add go "$(grep -m1 -oE '^go [0-9.]+' go/go.mod | cut -d' ' -f2)"
+          fi
+
+          if [ -d nodejs ]; then
+            v=$(jq -r '.engines.node // empty' nodejs/package.json 2>/dev/null)
+            v=${v:-$(from_dockerfile nodejs node)}
+            add nodejs "${v:-24}"
+          fi
+
+          if [ -d php ]; then
+            v=$(from_dockerfile php php)
+            add php "${v:-8.3}"
+          fi
+
+          if [ -d python ]; then
+            v=$(from_dockerfile python python)
+            add python "${v:-3.12}"
+          fi
+
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.lang }}
+    needs: detect
+    if: needs.detect.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.detect.outputs.matrix) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.lang }}
+    env:
+      PORT: 8000
+    steps:
+      - uses: actions/checkout@v7
+
+      # Toolchains. Only the one for this job's language runs.
+
+      - name: Set up .NET
+        if: matrix.lang == 'dotnet'
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: ${{ matrix.version }}
+
+      - name: Set up Java
+        if: matrix.lang == 'java'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.version }}
+          cache: maven
+
+      - name: Set up Go
+        if: matrix.lang == 'go'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+
+      - name: Set up Node.js
+        if: matrix.lang == 'nodejs'
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.version }}
+
+      - name: Set up PHP
+        if: matrix.lang == 'php'
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.version }}
+          extensions: curl, dom, intl, zip
+          tools: composer
+
+      - name: Set up Python
+        if: matrix.lang == 'python'
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.version }}
+
+      # Build
+
+      - name: .NET restore and build
+        if: matrix.lang == 'dotnet'
+        run: |
+          dotnet restore
+          dotnet build --no-restore
+
+      - name: Java package
+        if: matrix.lang == 'java'
+        run: |
+          if [ -f pom.xml ]; then
+            mvn -B -q package -DskipTests
+          elif [ -f gradlew ]; then
+            ./gradlew assemble
+          else
+            echo "::error::No pom.xml or gradlew in java/"
+            exit 1
+          fi
+
+      - name: Go vet and build
+        if: matrix.lang == 'go'
+        run: |
+          go vet ./...
+          go build ./...
+
+      - name: npm install
+        if: matrix.lang == 'nodejs'
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            echo "::warning::nodejs/ has no package-lock.json, using npm install"
+            npm install
+          fi
+
+      - name: Composer install and PHP lint
+        if: matrix.lang == 'php'
+        run: |
+          composer install --no-interaction --no-progress
+          find . -name '*.php' -not -path './vendor/*' -print0 | xargs -0 -n1 php -l
+
+      - name: pip install and compile
+        if: matrix.lang == 'python'
+        run: |
+          pip install -r requirements.txt
+          find . -name '*.py' -print0 | xargs -0 python -m py_compile
+
+      # Start the server and check that the home page loads
+
+      - name: Write a .env with dummy credentials
+        if: contains(fromJSON('["nodejs", "php", "python"]'), matrix.lang)
+        run: |
+          if [ ! -f .env.sample ]; then
+            echo "No .env.sample, starting without a .env"
+            exit 0
+          fi
+          # Keys, secrets and ids get a dummy value, the rest (environment, urls, rates) stays as in the sample
+          sed -E 's/^([A-Z0-9_]*(KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|_ID|_STR)[A-Z0-9_]*)=.*/\1=dummy/' .env.sample > .env
+
+      - name: Start the server and load the home page
+        if: contains(fromJSON('["nodejs", "php", "python"]'), matrix.lang)
+        env:
+          LANG_DIR: ${{ matrix.lang }}
+        run: |
+          case "$LANG_DIR" in
+            nodejs) start="npm start" ;;
+            php)    if [ -f router.php ]; then start="php -S 127.0.0.1:$PORT router.php"; else start="php -S 127.0.0.1:$PORT"; fi ;;
+            python) start="python server.py" ;;
+          esac
+
+          echo "Running: $start"
+          $start > server.log 2>&1 &
+          server=$!
+
+          for _ in $(seq 1 30); do
+            if curl -fs -o /dev/null --max-time 5 "http://127.0.0.1:$PORT/"; then
+              echo "Home page loaded on port $PORT"
+              kill "$server"
+              exit 0
+            fi
+            if ! kill -0 "$server" 2>/dev/null; then
+              echo "::error::The server stopped on startup"
+              break
+            fi
+            sleep 1
+          done
+
+          echo "::error::The home page did not load on port $PORT"
+          echo "--- server.log ---"
+          cat server.log
+          kill "$server" 2>/dev/null || true
+          exit 1
+
+  # One check with a fixed name, handy for branch protection
+  result:
+    name: All backends build
+    needs: [detect, build]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the build jobs
+        env:
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: |
+          if [ "$FAILED" = "true" ]; then
+            echo "::error::At least one backend failed to build or start"
+            exit 1
+          fi
+          echo "All backends built"
